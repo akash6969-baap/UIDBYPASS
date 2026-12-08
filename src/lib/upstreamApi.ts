@@ -232,13 +232,40 @@ export async function upstreamCheckUid(uid: string): Promise<{
   return { ok: true, status: 200, found: true, item: normalized };
 }
 
+export interface UpstreamHealthStatus {
+  online: boolean;
+  latencyMs?: number;
+  error?: string;
+  checkedAt: string;
+}
+
+function classifyUpstreamError(err: unknown): string {
+  const code =
+    typeof err === "object" && err !== null && "cause" in err
+      ? String((err as { cause?: { code?: unknown } }).cause?.code || "")
+      : "";
+  const msg = err instanceof Error ? err.message : "";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || msg.includes("ENOTFOUND")) {
+    return "Upstream DNS unreachable";
+  }
+  if (code === "ETIMEDOUT" || code === "ECONNABORTED" || msg.includes("Timeout")) {
+    return "Upstream connection timed out";
+  }
+  if (code === "ECONNREFUSED") {
+    return "Upstream server refused connection";
+  }
+  return "Upstream server unreachable";
+}
+
 /**
- * Calls upstream `GET /list` using `X-API-KEY` and normalizes array or map payloads.
+ * Calls upstream `GET /list` and normalizes array or map payloads.
+ * Also probes key validity safely without exposing secrets or hostnames.
  */
 export async function upstreamListUids(): Promise<{
   ok: boolean;
   status: number;
   data: NormalizedUidItem[];
+  upstreamHealth: UpstreamHealthStatus;
   error?: string;
 }> {
   const upstream = getUpstreamConfig();
@@ -247,56 +274,107 @@ export async function upstreamListUids(): Promise<{
       ok: false,
       status: 503,
       data: [],
+      upstreamHealth: {
+        online: false,
+        error: "Upstream API key not configured",
+        checkedAt: new Date().toISOString(),
+      },
       error: "Upstream API key is not configured on the server (.env).",
     };
   }
 
-  const selfGateway = isSelfGateway(upstream.baseUrl);
-  const response = await fetch(`${upstream.baseUrl}/list`, {
-    method: "GET",
-    headers: selfGateway
-      ? { "Content-Type": "application/json", "X-AUTH-KEY": upstream.apiKey }
-      : { "Content-Type": "application/json", "X-API-KEY": upstream.apiKey },
-    cache: "no-store",
-  });
-
-  const json = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    return {
-      ok: false,
-      status: response.status,
-      data: [],
-      error: json.error || json.message || "Failed to fetch UIDs from upstream.",
-    };
-  }
-
   let items: NormalizedUidItem[] = [];
-  const rawData = json.data !== undefined ? json.data : json;
+  const startedAt = Date.now();
+  let upstreamHealth: UpstreamHealthStatus = {
+    online: false,
+    checkedAt: new Date().toISOString(),
+  };
 
-  if (Array.isArray(rawData)) {
-    items = rawData.map((entry) =>
-      normalizeUpstreamRecord((entry || {}) as Record<string, unknown>)
-    );
-  } else if (rawData && typeof rawData === "object") {
-    const obj = rawData as Record<string, unknown>;
-    if (Array.isArray(obj.uids)) {
-      items = obj.uids.map((entry) =>
-        normalizeUpstreamRecord((entry || {}) as Record<string, unknown>)
-      );
+  try {
+    const selfGateway = isSelfGateway(upstream.baseUrl);
+    const reqHeaders: Record<string, string> = selfGateway
+      ? { "Content-Type": "application/json", "X-AUTH-KEY": upstream.apiKey }
+      : { "Content-Type": "application/json", "X-API-KEY": upstream.apiKey };
+
+    const [listRes, keyProbeRes] = await Promise.all([
+      fetch(`${upstream.baseUrl}/list`, {
+        method: "GET",
+        headers: reqHeaders,
+        cache: "no-store",
+        signal: AbortSignal.timeout(6000),
+      }),
+      selfGateway
+        ? Promise.resolve(null)
+        : fetch(`${upstream.baseUrl}/info?account_id=0`, {
+            method: "GET",
+            headers: reqHeaders,
+            cache: "no-store",
+            signal: AbortSignal.timeout(6000),
+          }).catch(() => null),
+    ]);
+
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const json = await listRes.json().catch(() => ({}));
+
+    if (listRes.status === 401 || listRes.status === 403 || keyProbeRes?.status === 401 || keyProbeRes?.status === 403) {
+      upstreamHealth = {
+        online: false,
+        latencyMs,
+        error: "Upstream API key invalid or deactivated",
+        checkedAt: new Date().toISOString(),
+      };
+    } else if (!listRes.ok) {
+      upstreamHealth = {
+        online: false,
+        latencyMs,
+        error: `Upstream server error (HTTP ${listRes.status})`,
+        checkedAt: new Date().toISOString(),
+      };
     } else {
-      items = Object.entries(obj).map(([key, val]) => {
-        if (val && typeof val === "object") {
-          return normalizeUpstreamRecord(val as Record<string, unknown>, key);
-        }
-        return {
-          uid: key,
-          days: typeof val === "number" ? val : parseInt(String(val), 10) || 30,
-          name: `UID_${key}`,
-          createdBy: "System",
-          createdAt: new Date().toLocaleDateString(),
-        };
-      });
+      upstreamHealth = {
+        online: true,
+        latencyMs,
+        checkedAt: new Date().toISOString(),
+      };
     }
+
+    if (listRes.ok) {
+      const rawData = json.data !== undefined ? json.data : json;
+
+      if (Array.isArray(rawData)) {
+        items = rawData.map((entry) =>
+          normalizeUpstreamRecord((entry || {}) as Record<string, unknown>)
+        );
+      } else if (rawData && typeof rawData === "object") {
+        const obj = rawData as Record<string, unknown>;
+        if (Array.isArray(obj.uids)) {
+          items = obj.uids.map((entry) =>
+            normalizeUpstreamRecord((entry || {}) as Record<string, unknown>)
+          );
+        } else {
+          items = Object.entries(obj).map(([key, val]) => {
+            if (val && typeof val === "object") {
+              return normalizeUpstreamRecord(val as Record<string, unknown>, key);
+            }
+            return {
+              uid: key,
+              days: typeof val === "number" ? val : parseInt(String(val), 10) || 30,
+              name: `UID_${key}`,
+              createdBy: "System",
+              createdAt: new Date().toLocaleDateString(),
+            };
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Upstream /list unreachable, falling back to MongoDB WhitelistedUid:", err);
+    upstreamHealth = {
+      online: false,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      error: classifyUpstreamError(err),
+      checkedAt: new Date().toISOString(),
+    };
   }
 
   // Merge local MongoDB metadata (name, createdBy) and fallback records when upstream /list is empty
@@ -332,5 +410,5 @@ export async function upstreamListUids(): Promise<{
     }
   }
 
-  return { ok: true, status: 200, data: items };
+  return { ok: true, status: 200, data: items, upstreamHealth };
 }

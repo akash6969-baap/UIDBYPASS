@@ -228,7 +228,7 @@ export function hasConfiguredAdminCredentials(): boolean {
  */
 export function getUpstreamConfig(): { baseUrl: string; apiKey: string } | null {
   const baseUrl = (
-    process.env.UPSTREAM_API_BASE_URL || "https://auth.mani272api.xyz/api/v1/uid-api"
+    process.env.UPSTREAM_API_BASE_URL || "https://mani272api.xyz/api/v1/uid-api"
   )
     .trim()
     .replace(/\/+$/, "");

@@ -26,7 +26,19 @@ export async function GET() {
             (item) => item.createdBy === session.username || item.name === session.username
           );
 
-    return NextResponse.json({ success: true, data: visibleList }, { status: 200 });
+    const safeHealth =
+      session.role === "ADMIN"
+        ? result.upstreamHealth
+        : {
+            online: result.upstreamHealth.online,
+            latencyMs: result.upstreamHealth.latencyMs,
+            checkedAt: result.upstreamHealth.checkedAt,
+          };
+
+    return NextResponse.json(
+      { success: true, data: visibleList, upstreamHealth: safeHealth },
+      { status: 200 }
+    );
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : "Failed to communicate with upstream API";
     return NextResponse.json({ success: false, error: msg }, { status: 500 });

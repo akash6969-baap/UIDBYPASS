@@ -63,6 +63,12 @@ export default function Home() {
   
   // App Config
   const [isMockMode, setIsMockMode] = useState(false);
+  const [upstreamHealth, setUpstreamHealth] = useState<{
+    online: boolean;
+    latencyMs?: number;
+    error?: string;
+    checkedAt?: string;
+  } | null>(null);
   
   // UI State
   const [isConnecting, setIsConnecting] = useState(false);
@@ -261,6 +267,20 @@ export default function Home() {
   const loadAuthenticatedResources = async (role: "ADMIN" | "RESELLER") => {
     try {
       const res = await makePanelUidCall("GET");
+      if (res.data?.upstreamHealth) {
+        setUpstreamHealth(res.data.upstreamHealth);
+        if (!res.data.upstreamHealth.online) {
+          showToast(
+            res.data.upstreamHealth.error || "Upstream API gateway unreachable.",
+            "error"
+          );
+        }
+      } else if (!res.ok) {
+        setUpstreamHealth({
+          online: false,
+          error: res.error || "Failed to reach upstream API",
+        });
+      }
       const listData = res.data?.data || [];
       if (res.ok && Array.isArray(listData)) {
         const remoteList: UIDItem[] = listData.map(
@@ -272,6 +292,7 @@ export default function Home() {
             days?: number;
             createdAt?: string;
             creator?: string;
+            createdBy?: string;
           }) => {
             let daysLeft = 30;
             if (item.expiresAt) {
@@ -282,7 +303,7 @@ export default function Home() {
               uid: item.identifier || item.uid || "Unknown",
               name: item.name || `Node_${item.identifier || "UID"}`,
               days: item.days || daysLeft,
-              createdBy: item.creator || "System",
+              createdBy: item.createdBy || item.creator || "System",
               createdAt: item.createdAt
                 ? new Date(item.createdAt).toLocaleDateString()
                 : new Date().toLocaleDateString(),
@@ -295,6 +316,7 @@ export default function Home() {
       }
     } catch (err) {
       console.log("Remote UID list fetch fallback:", err);
+      setUpstreamHealth({ online: false, error: "Gateway status check failed" });
     }
 
     if (role === "ADMIN") {
@@ -1623,7 +1645,31 @@ console.log(data);`}
 
             {/* Content Area - ONLY THIS AREA SCROLLS */}
             <div className="flex-1 h-full overflow-y-auto px-8 py-6 flex flex-col min-w-0">
-              
+
+              {/* LIVE UPSTREAM GATEWAY OUTAGE ALERT BANNER */}
+              {upstreamHealth && !upstreamHealth.online && (
+                <div className="mb-6 bg-red-950/50 border border-red-700/70 rounded-2xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-mono animate-fade-in">
+                  <div className="flex items-center space-x-3">
+                    <span className="h-2.5 w-2.5 rounded-full bg-red-500 animate-ping shrink-0" />
+                    <div className="text-xs">
+                      <span className="font-black text-red-300 uppercase tracking-wider">Upstream Gateway Offline: </span>
+                      <span className="text-red-100">
+                        {userRole === "ADMIN"
+                          ? upstreamHealth.error || "Upstream API unreachable (check server env)"
+                          : "Provisioning service temporarily unavailable"}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => userRole && loadAuthenticatedResources(userRole)}
+                    className="px-3.5 py-1.5 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/50 text-red-200 text-[10px] font-bold uppercase tracking-wider shrink-0 transition-all"
+                  >
+                    Re-check Now
+                  </button>
+                </div>
+              )}
+
               {/* OVERVIEW TAB - FULL CLEAN & AESTHETIC DASHBOARD */}
               {activeTab === "OVERVIEW" && (
                 <div className="space-y-8 animate-fade-in font-sans">
@@ -1709,23 +1755,67 @@ console.log(data);`}
                       </div>
                     )}
 
-                    {/* CARD 3: System Status */}
-                    <div className="bg-zinc-950/80 border border-zinc-800/80 hover:border-zinc-700 rounded-2xl p-6 relative overflow-hidden group transition-all duration-300 shadow-xl">
+                    {/* CARD 3: Live System Gateway Status */}
+                    <div className={`bg-zinc-950/80 border rounded-2xl p-6 relative overflow-hidden group transition-all duration-300 shadow-xl ${
+                      upstreamHealth === null
+                        ? "border-zinc-800/80"
+                        : upstreamHealth.online
+                        ? "border-zinc-800/80 hover:border-emerald-800/70"
+                        : "border-red-800/80 bg-red-950/20"
+                    }`}>
                       <div className="flex justify-between items-center mb-4">
                         <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-400 font-bold">
                           System Gateway Status
                         </span>
-                        <span className="text-[10px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800/80 px-2.5 py-0.5 rounded-full font-bold">
-                          &lt; 50ms latency
+                        <span className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full font-bold border ${
+                          upstreamHealth === null
+                            ? "text-zinc-400 bg-zinc-900 border-zinc-800"
+                            : upstreamHealth.online
+                            ? "text-emerald-400 bg-emerald-950/60 border-emerald-800/80"
+                            : "text-red-400 bg-red-950/60 border-red-800/80"
+                        }`}>
+                          {upstreamHealth === null
+                            ? "Checking..."
+                            : upstreamHealth.online
+                            ? `${upstreamHealth.latencyMs ?? 0}ms latency`
+                            : "Disconnected"}
                         </span>
                       </div>
                       <div className="text-2xl font-bold text-white font-mono flex items-center space-x-3 mt-2">
-                        <span className="h-2.5 w-2.5 bg-emerald-400 rounded-full animate-pulse shadow-[0_0_10px_#34d399]" />
-                        <span>OPERATIONAL</span>
+                        <span className={`h-2.5 w-2.5 rounded-full ${
+                          upstreamHealth === null
+                            ? "bg-zinc-500 animate-pulse"
+                            : upstreamHealth.online
+                            ? "bg-emerald-400 animate-pulse shadow-[0_0_10px_#34d399]"
+                            : "bg-red-500 animate-ping"
+                        }`} />
+                        <span className={upstreamHealth && !upstreamHealth.online ? "text-red-400" : "text-white"}>
+                          {upstreamHealth === null
+                            ? "CHECKING..."
+                            : upstreamHealth.online
+                            ? "OPERATIONAL"
+                            : "UPSTREAM OFFLINE"}
+                        </span>
                       </div>
-                      <div className="text-xs text-zinc-400 mt-4 flex items-center justify-between pt-4 border-t border-zinc-900 font-mono">
-                        <span>API Proxy Gateway</span>
-                        <span className="text-emerald-400 font-bold">100% Uptime</span>
+                      <div className="text-xs text-zinc-400 mt-4 flex items-center justify-between pt-4 border-t border-zinc-900 font-mono gap-2">
+                        <span className="truncate">
+                          {upstreamHealth && !upstreamHealth.online
+                            ? (userRole === "ADMIN" ? upstreamHealth.error || "Check upstream config" : "Service unavailable")
+                            : "Live Upstream Probe"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => userRole && loadAuthenticatedResources(userRole)}
+                          className={`font-bold shrink-0 hover:underline ${
+                            upstreamHealth === null
+                              ? "text-zinc-400"
+                              : upstreamHealth.online
+                              ? "text-emerald-400"
+                              : "text-red-400"
+                          }`}
+                        >
+                          Refresh &rarr;
+                        </button>
                       </div>
                     </div>
 
@@ -2173,9 +2263,12 @@ console.log(data);`}
                       <button
                         onClick={async () => {
                           const res = await makePanelUidCall("GET");
+                          if (res.data?.upstreamHealth) {
+                            setUpstreamHealth(res.data.upstreamHealth);
+                          }
                           const listData = res.data?.data || [];
                           if (res.ok && Array.isArray(listData)) {
-                            const remoteList: UIDItem[] = listData.map((item: { identifier?: string; uid?: string; name?: string; expiresAt?: string; days?: number; createdAt?: string; creator?: string }) => {
+                            const remoteList: UIDItem[] = listData.map((item: { identifier?: string; uid?: string; name?: string; expiresAt?: string; days?: number; createdAt?: string; creator?: string; createdBy?: string }) => {
                               let daysLeft = 30;
                               if (item.expiresAt) {
                                 const diffMs = new Date(item.expiresAt).getTime() - new Date().getTime();
@@ -2185,13 +2278,17 @@ console.log(data);`}
                                 uid: item.identifier || item.uid || "Unknown",
                                 name: item.name || `Node_${item.identifier || "UID"}`,
                                 days: item.days || daysLeft,
-                                createdBy: item.creator || "System",
+                                createdBy: item.createdBy || item.creator || "System",
                                 createdAt: item.createdAt ? new Date(item.createdAt).toLocaleDateString() : new Date().toLocaleDateString(),
                               };
                             });
                             setUids(remoteList);
                             localStorage.setItem("mono_local_uids", JSON.stringify(remoteList));
-                            showToast(`Synced ${remoteList.length} UIDs with live database!`, "success");
+                            if (res.data?.upstreamHealth && !res.data.upstreamHealth.online) {
+                              showToast(res.data.upstreamHealth.error || "Upstream gateway offline (showing cached DB).", "error");
+                            } else {
+                              showToast(`Synced ${remoteList.length} UIDs with live database!`, "success");
+                            }
                           } else {
                             showToast(res.error || "Failed to sync with live database.", "error");
                           }
